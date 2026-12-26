@@ -8,23 +8,28 @@ export default defineConfig({
     react(),
     VitePWA({
       registerType: 'autoUpdate',
-      includeAssets: ['icon-192.png', 'icon-512.png'],
+      includeAssets: ['icon-192.png', 'icon-512.png', 'maskable-512.png', 'apple-touch-icon.png'],
       manifest: {
+        id: '/hemden-tracker/',
         name: 'Hemden-Tracker',
         short_name: 'Hemden',
         description: 'Tracke wann deine Hemden zuletzt gewaschen wurden',
+        lang: 'de',
         theme_color: '#1a1a1a',
-        background_color: '#f5f4f0',
+        background_color: '#1a1a1a',
         display: 'standalone',
         orientation: 'portrait',
+        scope: '/hemden-tracker/',
         start_url: '/hemden-tracker/',
         icons: [
-          { src: '/hemden-tracker/icon-192.png', sizes: '192x192', type: 'image/png' },
-          { src: '/hemden-tracker/icon-512.png', sizes: '512x512', type: 'image/png' }
+          { src: 'icon-192.png', sizes: '192x192', type: 'image/png', purpose: 'any' },
+          { src: 'icon-512.png', sizes: '512x512', type: 'image/png', purpose: 'any' },
+          { src: 'maskable-512.png', sizes: '512x512', type: 'image/png', purpose: 'maskable' }
         ]
       },
       workbox: {
-        globPatterns: ['**/*.{js,css,html,ico,png,svg}']
+        globPatterns: ['**/*.{js,css,html,ico,png,svg}'],
+        navigateFallback: '/hemden-tracker/index.html'
       }
     })
   ]

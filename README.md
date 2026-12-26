@@ -2,7 +2,7 @@
 
 PWA zum Tracken wann Hemden zuletzt gewaschen wurden.
 
-**Live:** https://DEIN-USERNAME.github.io/hemden-tracker/
+**Live:** https://stooocki.github.io/hemden-tracker/
 
 ## Auf dem Handy installieren
 

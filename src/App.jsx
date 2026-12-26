@@ -2,6 +2,63 @@ import { useState, useEffect, useRef } from "react";
 
 const STORAGE_KEY = "hemden-tracker-v2";
 const SORT_KEY = "hemden-tracker-sort";
+const LAYOUT_KEY = "hemden-tracker-layout";
+const EXPORT_KEY = "hemden-tracker-lastexport";
+
+// ---- Sicherungen in IndexedDB (groß, getrennt vom Hauptspeicher) ----
+function idbOpen() {
+  return new Promise((res, rej) => {
+    if (!window.indexedDB) return rej(new Error("no-idb"));
+    const r = indexedDB.open("hemden-tracker", 1);
+    r.onupgradeneeded = () => r.result.createObjectStore("kv");
+    r.onsuccess = () => res(r.result);
+    r.onerror = () => rej(r.error);
+  });
+}
+async function idbGet(k) {
+  const db = await idbOpen();
+  return new Promise((res, rej) => { const q = db.transaction("kv").objectStore("kv").get(k); q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error); });
+}
+async function idbSet(k, v) {
+  const db = await idbOpen();
+  return new Promise((res, rej) => { const t = db.transaction("kv", "readwrite"); t.objectStore("kv").put(v, k); t.oncomplete = () => res(); t.onerror = () => rej(t.error); });
+}
+async function loadSnaps() { try { const a = await idbGet("snaps"); return Array.isArray(a) ? a : []; } catch { return []; } }
+async function pushSnap(shirts, reason, force = false) {
+  try {
+    if (!shirts.length) return;
+    const list = await loadSnaps();
+    if (!force && list.length && new Date(list[0].ts).toDateString() === new Date().toDateString() && reason === "Tagessicherung") return;
+    await idbSet("snaps", [{ ts: Date.now(), reason, shirts }, ...list].slice(0, 8));
+  } catch {}
+}
+function cleanShirts(arr) {
+  const seen = new Set(), out = [];
+  (Array.isArray(arr) ? arr : []).forEach((r, i) => {
+    if (!r || typeof r !== "object" || Array.isArray(r)) return;
+    let id = r.id; if (id == null || seen.has(id)) id = Date.now() + i + Math.random();
+    seen.add(id);
+    out.push({
+      ...r, id, name: String(r.name || "Hemd"), colorId: r.colorId || "weiss",
+      photo: typeof r.photo === "string" ? r.photo : null,
+      lastWashed: r.lastWashed || null,
+      wearLog: Array.isArray(r.wearLog) ? r.wearLog.filter(d => typeof d === "string") : [],
+    });
+  });
+  return out;
+}
+function mergeShirts(cur, inc) {
+  const m = new Map(cur.map(s => [s.id, s]));
+  inc.forEach(s => {
+    const ex = m.get(s.id);
+    if (!ex) { m.set(s.id, s); return; }
+    const log = [...new Set([...(ex.wearLog || []), ...(s.wearLog || [])])].sort();
+    const lw = [ex.lastWashed, s.lastWashed].filter(Boolean).sort().at(-1) || null;
+    m.set(s.id, { ...ex, ...s, photo: s.photo || ex.photo, wearLog: log, lastWashed: lw });
+  });
+  return [...m.values()];
+}
+function daysAgo(ts) { return Math.floor((Date.now() - ts) / 86400000); }
 
 const SHIRT_COLORS = [
   { id: "weiss", label: "Weiß", hex: "#f8f8f6", border: "#d0ccc0" },
@@ -77,7 +134,7 @@ function ShirtIcon({ color }) {
   );
 }
 
-function compressImage(file, maxSize = 600) {
+function compressImage(file, maxSize = 900) {
   return new Promise((resolve) => {
     const reader = new FileReader();
     reader.onload = (e) => {
@@ -89,7 +146,7 @@ function compressImage(file, maxSize = 600) {
         else if (h > maxSize) { w = Math.round(w * maxSize / h); h = maxSize; }
         canvas.width = w; canvas.height = h;
         canvas.getContext("2d").drawImage(img, 0, 0, w, h);
-        resolve(canvas.toDataURL("image/jpeg", 0.75));
+        resolve(canvas.toDataURL("image/jpeg", 0.82));
       };
       img.src = e.target.result;
     };
@@ -123,10 +180,24 @@ const DEFAULT_SHIRTS = [
 ];
 
 export default function HemdenTracker() {
-  const [shirts, setShirts] = useState(() => {
-    try { const s = localStorage.getItem(STORAGE_KEY); return s ? JSON.parse(s) : DEFAULT_SHIRTS; }
-    catch { return DEFAULT_SHIRTS; }
-  });
+  const initRef = useRef(null);
+  if (initRef.current === null) {
+    let list = DEFAULT_SHIRTS, bad = false, raw = null;
+    try {
+      raw = localStorage.getItem(STORAGE_KEY);
+      if (raw) { const p = JSON.parse(raw); if (!Array.isArray(p)) throw new Error("format"); list = p; }
+    } catch { bad = true; }
+    initRef.current = { list, bad, raw };
+  }
+  const loadBad = initRef.current.bad;
+  const [shirts, setShirts] = useState(initRef.current.list);
+  const [saveErr, setSaveErr] = useState(false);
+  const [lightbox, setLightbox] = useState(null);
+  const [layout, setLayout] = useState(() => { try { return localStorage.getItem(LAYOUT_KEY) || "list"; } catch { return "list"; } });
+  const [snaps, setSnaps] = useState([]);
+  const [lastExport, setLastExport] = useState(() => { try { return +localStorage.getItem(EXPORT_KEY) || 0; } catch { return 0; } });
+  const [imp, setImp] = useState(null);
+  const [toast, setToast] = useState("");
   const [sortMode, setSortMode] = useState(() => localStorage.getItem(SORT_KEY) || "worn");
   const [view, setView] = useState("list");
   const [selected, setSelected] = useState(null);
@@ -138,13 +209,29 @@ export default function HemdenTracker() {
   const [importError, setImportError] = useState(null);
   const importRef = useRef();
 
+  // Schreibt nur, wenn das Laden geklappt hat. Fehler werden sichtbar gemeldet.
   useEffect(() => {
-    try { localStorage.setItem(STORAGE_KEY, JSON.stringify(shirts)); } catch {}
+    if (loadBad) return;
+    try { localStorage.setItem(STORAGE_KEY, JSON.stringify(shirts)); setSaveErr(false); }
+    catch { setSaveErr(true); }
   }, [shirts]);
 
   useEffect(() => {
-    localStorage.setItem(SORT_KEY, sortMode);
+    try { localStorage.setItem(SORT_KEY, sortMode); } catch {}
   }, [sortMode]);
+  useEffect(() => { try { localStorage.setItem(LAYOUT_KEY, layout); } catch {} }, [layout]);
+
+  useEffect(() => {
+    if (loadBad) return;
+    (async () => {
+      try { if (navigator.storage?.persist) await navigator.storage.persist(); } catch {}
+      await pushSnap(shirts, "Tagessicherung");
+      setSnaps(await loadSnaps());
+    })();
+  }, []);
+
+  function flash(m) { setToast(m); setTimeout(() => setToast(""), 3000); }
+  async function safely(reason, fn) { await pushSnap(shirts, reason, true); fn(); setSnaps(await loadSnaps()); }
 
   const today = new Date().toISOString().split("T")[0];
 
@@ -174,47 +261,69 @@ export default function HemdenTracker() {
   }
 
   function deleteShirt(id) {
-    setShirts(prev => prev.filter(s => s.id !== id));
-    setView("list"); setSelected(null);
+    if (!window.confirm("Dieses Hemd wirklich löschen?")) return;
+    safely("Vor dem Löschen", () => { setShirts(prev => prev.filter(s => s.id !== id)); setView("list"); setSelected(null); });
   }
 
-  // --- BACKUP: Export ---
-  function exportData() {
-    const data = { version: 2, exportedAt: new Date().toISOString(), shirts };
-    const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `hemden-backup-${today}.json`;
-    a.click();
-    URL.revokeObjectURL(url);
+  // --- BACKUP: Export (Teilen-Menü, sonst Download) ---
+  async function exportData() {
+    const data = { app: "hemden-tracker", version: 3, exportedAt: new Date().toISOString(), shirts };
+    const file = new File([JSON.stringify(data)], `hemden-backup-${today}.json`, { type: "application/json" });
+    let done = false;
+    try {
+      if (navigator.canShare && navigator.canShare({ files: [file] })) { await navigator.share({ files: [file], title: "Hemden-Tracker Backup" }); done = true; }
+    } catch (e) { if (e && e.name === "AbortError") return; }
+    if (!done) {
+      const url = URL.createObjectURL(file);
+      const a = document.createElement("a"); a.href = url; a.download = file.name;
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 10000);
+    }
+    const now = Date.now(); setLastExport(now);
+    try { localStorage.setItem(EXPORT_KEY, String(now)); } catch {}
+    flash("Backup erstellt ✓");
   }
 
-  // --- BACKUP: Import ---
+  // --- BACKUP: Import (prüfen, dann Zusammenführen oder Ersetzen) ---
   function importData(e) {
     const file = e.target.files[0];
+    e.target.value = "";
     if (!file) return;
     const reader = new FileReader();
     reader.onload = (ev) => {
       try {
-        const data = JSON.parse(ev.target.result);
-        if (!data.shirts || !Array.isArray(data.shirts)) throw new Error("Ungültiges Format");
-        setShirts(data.shirts);
+        let data = JSON.parse(ev.target.result);
+        if (Array.isArray(data)) data = { shirts: data };
+        if (!data || !Array.isArray(data.shirts)) throw new Error("Ungültiges Format");
+        const clean = cleanShirts(data.shirts);
+        if (!clean.length && data.shirts.length) throw new Error("leer");
         setImportError(null);
-        setView("list");
-        alert(`✅ ${data.shirts.length} Hemden erfolgreich importiert!`);
+        setImp({ data: clean });
       } catch {
-        setImportError("Datei konnte nicht gelesen werden. Bitte eine gültige Backup-Datei wählen.");
+        setImportError("Datei konnte nicht gelesen werden. Es wurde nichts verändert.");
       }
     };
+    reader.onerror = () => setImportError("Datei konnte nicht gelesen werden. Es wurde nichts verändert.");
     reader.readAsText(file);
-    e.target.value = "";
+  }
+  function doImport(mode) {
+    const inc = imp.data; setImp(null);
+    safely("Vor dem Import", () => { setShirts(mode === "merge" ? mergeShirts(shirts, inc) : inc); setView("list"); flash("Import abgeschlossen ✓"); });
+  }
+  async function restoreSnap(x) {
+    if (!window.confirm(`Sicherung vom ${new Date(x.ts).toLocaleString("de-DE")} (${x.shirts.length} Hemden) laden? Die aktuellen Daten werden vorher ebenfalls gesichert.`)) return;
+    safely("Vor dem Wiederherstellen", () => { setShirts(cleanShirts(x.shirts)); setView("list"); flash("Sicherung geladen ✓"); });
+  }
+  function rawDownload() {
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(new Blob([initRef.current.raw || ""], { type: "application/json" }));
+    a.download = "hemden-rohdaten.json"; a.click();
   }
 
   const selectedShirt = shirts.find(s => s.id === selected);
 
   const st = {
-    wrap: { fontFamily: "'Inter', system-ui, sans-serif", maxWidth: 420, margin: "0 auto", background: "#f5f4f0", minHeight: "100vh", paddingBottom: 32 },
+    wrap: { fontFamily: "'Inter', system-ui, sans-serif", maxWidth: 420, margin: "0 auto", background: "#f5f4f0", minHeight: "100vh", paddingBottom: 96 },
     header: { background: "#1a1a1a", color: "#fff", padding: "18px 20px 14px", display: "flex", alignItems: "center", justifyContent: "space-between" },
     title: { margin: 0, fontSize: 20, fontWeight: 700, letterSpacing: "-0.5px" },
     subtitle: { margin: "2px 0 0", fontSize: 12, color: "#999", fontWeight: 400 },
@@ -233,12 +342,54 @@ export default function HemdenTracker() {
   function CardThumb({ shirt }) {
     const color = SHIRT_COLORS.find(c => c.id === shirt.colorId) || SHIRT_COLORS[0];
     if (shirt.photo) return (
-      <div style={{ width: 56, height: 56, borderRadius: 10, overflow: "hidden", flexShrink: 0 }}>
+      <div onClick={e => { e.stopPropagation(); openPhoto(shirt); }}
+        style={{ width: 84, height: 108, borderRadius: 10, overflow: "hidden", flexShrink: 0, background: "#e8e6e0", border: "1px solid #e4e2dc" }}>
         <img src={shirt.photo} alt={shirt.name} style={{ width: "100%", height: "100%", objectFit: "cover" }} />
       </div>
     );
-    return <div style={{ width: 56, height: 56, display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0 }}><ShirtIcon color={color} /></div>;
+    return <div style={{ width: 84, height: 108, borderRadius: 10, background: "#efeee9", display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0 }}><ShirtIcon color={color} /></div>;
   }
+
+  function ColorDot({ shirt }) {
+    const c = SHIRT_COLORS.find(x => x.id === shirt.colorId) || SHIRT_COLORS[0];
+    const g = c.hex.startsWith("repeating");
+    return <span title={c.label} style={{ display: "inline-block", width: 12, height: 12, borderRadius: 6, verticalAlign: "middle", marginRight: 6, background: g ? undefined : c.hex, backgroundImage: g ? c.hex : undefined, border: `1.5px solid ${c.border}` }} />;
+  }
+
+  if (loadBad) return (
+    <div style={{ ...st.wrap, padding: 24 }}>
+      <h2 style={{ margin: "0 0 10px" }}>⚠️ Daten konnten nicht geladen werden</h2>
+      <p style={{ color: "#555", lineHeight: 1.5, fontSize: 14 }}>Zur Sicherheit wird <b>nichts überschrieben</b>. Sichere die Rohdaten und lade dann neu.</p>
+      <button style={{ ...st.btn(), width: "100%", marginTop: 12 }} onClick={() => location.reload()}>Erneut versuchen</button>
+      {initRef.current.raw && <button style={{ ...st.btnOutline, width: "100%", marginTop: 10 }} onClick={rawDownload}>Rohdaten sichern</button>}
+    </div>
+  );
+
+  const overlays = (
+    <>
+      {saveErr && <div style={{ position: "fixed", top: 0, left: 0, right: 0, zIndex: 300, background: "#c62828", color: "#fff", padding: "10px 14px", fontSize: 13, fontWeight: 700, textAlign: "center" }}>⚠️ Speichern fehlgeschlagen (Speicher voll?). Bitte jetzt ein Backup erstellen (⚙️).</div>}
+      {toast && <div style={{ position: "fixed", bottom: 24, left: "50%", transform: "translateX(-50%)", zIndex: 300, background: "#333", color: "#fff", padding: "10px 18px", borderRadius: 20, fontSize: 13, fontWeight: 600 }}>{toast}</div>}
+      {lightbox && (
+        <div onClick={() => setLightbox(null)} style={{ position: "fixed", inset: 0, zIndex: 400, background: "rgba(0,0,0,0.94)", display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center" }}>
+          <img src={lightbox.src} alt={lightbox.name} style={{ maxWidth: "100%", maxHeight: "86vh", objectFit: "contain", touchAction: "pinch-zoom" }} />
+          <div style={{ color: "#fff", marginTop: 12, fontSize: 15, fontWeight: 600 }}>{lightbox.name}</div>
+          <div style={{ color: "#aaa", marginTop: 4, fontSize: 12 }}>Tippen zum Schließen</div>
+        </div>
+      )}
+      {imp && (
+        <div style={{ position: "fixed", inset: 0, zIndex: 350, background: "rgba(0,0,0,0.6)", display: "flex", alignItems: "center", justifyContent: "center", padding: 16 }}>
+          <div style={{ background: "#fff", borderRadius: 16, padding: 20, width: "100%", maxWidth: 400 }}>
+            <p style={{ margin: "0 0 6px", fontWeight: 800, fontSize: 17 }}>📂 Backup importieren</p>
+            <p style={{ margin: "0 0 12px", fontSize: 13, color: "#666", lineHeight: 1.5 }}>Datei: <b>{imp.data.length} Hemden</b>. Aktuell in der App: <b>{shirts.length}</b>. Vorher wird automatisch eine Sicherung angelegt.</p>
+            <button style={{ ...st.btn(), width: "100%", marginBottom: 8 }} onClick={() => doImport("merge")}>Zusammenführen (nichts geht verloren)</button>
+            <button style={{ ...st.btnOutline, width: "100%", marginBottom: 8, color: "#c62828", borderColor: "#e0b0b0" }} onClick={() => doImport("replace")}>Alles ersetzen</button>
+            <button style={{ ...st.btnOutline, width: "100%", border: "none", color: "#888" }} onClick={() => setImp(null)}>Abbrechen</button>
+          </div>
+        </div>
+      )}
+    </>
+  );
+  const openPhoto = (shirt) => setLightbox({ src: shirt.photo, name: shirt.name });
 
   // --- LIST VIEW ---
   if (view === "list") {
@@ -246,6 +397,7 @@ export default function HemdenTracker() {
     const currentSortLabel = SORT_OPTIONS.find(o => o.id === sortMode)?.label;
     return (
       <div style={st.wrap}>
+        {overlays}
         <div style={st.header}>
           <div>
             <h1 style={st.title}>👔 Hemden-Tracker</h1>
@@ -263,6 +415,10 @@ export default function HemdenTracker() {
             style={{ background: "#f0f0ee", border: "none", borderRadius: 8, padding: "5px 12px", fontSize: 13, fontWeight: 600, cursor: "pointer", display: "flex", alignItems: "center", gap: 4 }}
           >
             {currentSortLabel} {showSort ? "▲" : "▼"}
+          </button>
+          <button onClick={() => setLayout(layout === "grid" ? "list" : "grid")}
+            style={{ marginLeft: "auto", background: "#f0f0ee", border: "none", borderRadius: 8, padding: "5px 12px", fontSize: 13, fontWeight: 600, cursor: "pointer" }}>
+            {layout === "grid" ? "☰ Liste" : "▦ Große Fotos"}
           </button>
         </div>
 
@@ -284,14 +440,39 @@ export default function HemdenTracker() {
               Noch keine Hemden. Füge dein erstes hinzu!
             </div>
           )}
-          {sorted.map(shirt => {
+          {layout === "grid" && sorted.length > 0 && (
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10, padding: "6px 14px" }}>
+              {sorted.map(shirt => {
+                const count = wearsSinceWash(shirt);
+                const wornToday = (shirt.wearLog || []).includes(today);
+                return (
+                  <div key={shirt.id} onClick={() => { setSelected(shirt.id); setView("detail"); }}
+                    style={{ background: "#fff", borderRadius: 14, overflow: "hidden", boxShadow: "0 1px 4px rgba(0,0,0,0.07)", cursor: "pointer", display: "flex", flexDirection: "column" }}>
+                    <div style={{ aspectRatio: "3 / 4", background: "#e8e6e0", display: "flex", alignItems: "center", justifyContent: "center", position: "relative" }}>
+                      {shirt.photo
+                        ? <img src={shirt.photo} alt={shirt.name} style={{ width: "100%", height: "100%", objectFit: "cover" }} />
+                        : <ShirtIcon color={SHIRT_COLORS.find(c => c.id === shirt.colorId) || SHIRT_COLORS[0]} />}
+                    </div>
+                    <div style={{ padding: "8px 10px 10px" }}>
+                      <p style={{ ...st.cardName, fontSize: 14, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}><ColorDot shirt={shirt} />{shirt.name}</p>
+                      <div style={{ margin: "5px 0 7px" }}><StatusBadge count={count} lastWashed={shirt.lastWashed} /></div>
+                      {wornToday
+                        ? <div style={{ fontSize: 12, color: "#2e7d32", fontWeight: 600 }}>✓ Heute getragen</div>
+                        : <button style={{ ...st.btn(), fontSize: 12, padding: "7px 10px", width: "100%" }} onClick={e => { e.stopPropagation(); markWorn(shirt.id); }}>Getragen</button>}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+          {layout !== "grid" && sorted.map(shirt => {
             const count = wearsSinceWash(shirt);
             const wornToday = (shirt.wearLog || []).includes(today);
             return (
               <div key={shirt.id} style={st.card} onClick={() => { setSelected(shirt.id); setView("detail"); }}>
                 <CardThumb shirt={shirt} />
                 <div style={st.cardInfo}>
-                  <p style={st.cardName}>{shirt.name}</p>
+                  <p style={st.cardName}><ColorDot shirt={shirt} />{shirt.name}</p>
                   <p style={st.cardSub}>Gewaschen: {formatDate(shirt.lastWashed)}</p>
                   <StatusBadge count={count} lastWashed={shirt.lastWashed} />
                 </div>
@@ -315,6 +496,7 @@ export default function HemdenTracker() {
   if (view === "settings") {
     return (
       <div style={st.wrap}>
+        {overlays}
         <div style={st.header}>
           <button onClick={() => setView("list")} style={{ background: "none", border: "none", color: "#fff", fontSize: 22, cursor: "pointer", padding: 0 }}>←</button>
           <h1 style={{ ...st.title, flex: 1, textAlign: "center" }}>Einstellungen</h1>
@@ -324,17 +506,17 @@ export default function HemdenTracker() {
 
           {/* Backup Export */}
           <div style={{ background: "#fff", borderRadius: 14, padding: "18px 16px", marginBottom: 12, boxShadow: "0 1px 4px rgba(0,0,0,0.07)" }}>
-            <p style={{ margin: "0 0 4px", fontWeight: 700, fontSize: 15 }}>💾 Backup exportieren</p>
-            <p style={{ margin: "0 0 14px", fontSize: 13, color: "#888" }}>Speichert alle Hemden und Daten als JSON-Datei. Wichtig bei Handywechsel oder wenn der Browser-Speicher gelöscht wird.</p>
+            <p style={{ margin: "0 0 4px", fontWeight: 700, fontSize: 15 }}>💾 Backup speichern / teilen</p>
+            <p style={{ margin: "0 0 14px", fontSize: 13, color: "#888" }}>Speichert alle Hemden und Daten als JSON-Datei. Wichtig bei Handywechsel oder wenn der Browser-Speicher gelöscht wird. Letztes Backup: <b style={{ color: lastExport && daysAgo(lastExport) <= 14 ? "#444" : "#c62828" }}>{lastExport ? (daysAgo(lastExport) === 0 ? "heute" : `vor ${daysAgo(lastExport)} Tagen`) : "noch nie"}</b></p>
             <button style={{ ...st.btn("#1565c0"), width: "100%" }} onClick={exportData}>
-              Backup herunterladen
+              Backup speichern / teilen
             </button>
           </div>
 
           {/* Backup Import */}
           <div style={{ background: "#fff", borderRadius: 14, padding: "18px 16px", marginBottom: 12, boxShadow: "0 1px 4px rgba(0,0,0,0.07)" }}>
             <p style={{ margin: "0 0 4px", fontWeight: 700, fontSize: 15 }}>📂 Backup importieren</p>
-            <p style={{ margin: "0 0 14px", fontSize: 13, color: "#888" }}>Stellt Daten aus einer Backup-Datei wieder her. Achtung: überschreibt alle aktuellen Daten!</p>
+            <p style={{ margin: "0 0 14px", fontSize: 13, color: "#888" }}>Stellt Daten aus einer Backup-Datei wieder her. Du kannst zusammenführen oder ersetzen.</p>
             {importError && <p style={{ color: "#c62828", fontSize: 13, margin: "0 0 10px" }}>{importError}</p>}
             <button style={{ ...st.btn("#2e7d32"), width: "100%" }} onClick={() => importRef.current.click()}>
               Backup laden
@@ -342,12 +524,26 @@ export default function HemdenTracker() {
             <input ref={importRef} type="file" accept=".json" style={{ display: "none" }} onChange={importData} />
           </div>
 
+          {/* Automatische Sicherungen */}
+          <div style={{ background: "#fff", borderRadius: 14, padding: "18px 16px", marginBottom: 12, boxShadow: "0 1px 4px rgba(0,0,0,0.07)" }}>
+            <p style={{ margin: "0 0 4px", fontWeight: 700, fontSize: 15 }}>🛟 Automatische Sicherungen</p>
+            <p style={{ margin: "0 0 10px", fontSize: 12, color: "#888" }}>Täglich sowie vor Löschen und Import, nur auf diesem Gerät. Ersetzt kein Datei-Backup.</p>
+            {snaps.length === 0 && <p style={{ fontSize: 13, color: "#aaa", margin: 0 }}>Noch keine.</p>}
+            {snaps.map(x => (
+              <div key={x.ts} style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, padding: "8px 0", borderTop: "1px solid #f0f0f0" }}>
+                <div style={{ fontSize: 13 }}>{new Date(x.ts).toLocaleString("de-DE", { day: "2-digit", month: "2-digit", year: "numeric", hour: "2-digit", minute: "2-digit" })}
+                  <div style={{ fontSize: 11, color: "#888" }}>{x.reason} · {x.shirts.length} Hemden</div></div>
+                <button style={{ ...st.btn(), padding: "7px 12px", fontSize: 12 }} onClick={() => restoreSnap(x)}>Laden</button>
+              </div>
+            ))}
+          </div>
+
           {/* Danger Zone */}
           <div style={{ background: "#fff", borderRadius: 14, padding: "18px 16px", boxShadow: "0 1px 4px rgba(0,0,0,0.07)" }}>
             <p style={{ margin: "0 0 4px", fontWeight: 700, fontSize: 15, color: "#c62828" }}>⚠️ Alle Daten löschen</p>
-            <p style={{ margin: "0 0 14px", fontSize: 13, color: "#888" }}>Löscht alle Hemden unwiderruflich. Vorher ein Backup erstellen!</p>
+            <p style={{ margin: "0 0 14px", fontSize: 13, color: "#888" }}>Löscht alle Hemden. Eine automatische Sicherung wird vorher angelegt, ein eigenes Backup ist trotzdem ratsam.</p>
             <button style={{ ...st.btn("#c62828"), width: "100%" }}
-              onClick={() => { if (window.confirm("Wirklich alle Daten löschen? Das kann nicht rückgängig gemacht werden.")) { setShirts([]); setView("list"); } }}>
+              onClick={() => { if (window.confirm("Wirklich alle Daten löschen? Eine automatische Sicherung wird vorher angelegt.")) { safely("Vor Alles löschen", () => { setShirts([]); setView("list"); }); } }}>
               Alle Daten löschen
             </button>
           </div>
@@ -367,15 +563,16 @@ export default function HemdenTracker() {
 
     return (
       <div style={st.wrap}>
+        {overlays}
         <div style={st.header}>
           <button onClick={() => setView("list")} style={{ background: "none", border: "none", color: "#fff", fontSize: 22, cursor: "pointer", padding: 0 }}>←</button>
           <h1 style={{ ...st.title, flex: 1, textAlign: "center" }}>{shirt.name}</h1>
           <button onClick={() => deleteShirt(shirt.id)} style={{ background: "none", border: "none", color: "#ff6b6b", fontSize: 18, cursor: "pointer", padding: 0 }}>🗑</button>
         </div>
 
-        <div style={{ position: "relative", background: shirt.photo ? "#000" : "#e8e6e0", height: 200, display: "flex", alignItems: "center", justifyContent: "center", overflow: "hidden" }}>
+        <div style={{ position: "relative", background: shirt.photo ? "#111" : "#e8e6e0", height: shirt.photo ? 380 : 200, display: "flex", alignItems: "center", justifyContent: "center", overflow: "hidden" }}>
           {shirt.photo
-            ? <img src={shirt.photo} alt={shirt.name} style={{ width: "100%", height: "100%", objectFit: "cover", opacity: 0.92 }} />
+            ? <img src={shirt.photo} alt={shirt.name} onClick={() => openPhoto(shirt)} style={{ width: "100%", height: "100%", objectFit: "contain", cursor: "zoom-in" }} />
             : <ShirtIcon color={color} />}
           <label style={{ position: "absolute", bottom: 10, right: 12, background: "rgba(0,0,0,0.55)", color: "#fff", borderRadius: 20, padding: "5px 12px", fontSize: 12, cursor: "pointer", fontWeight: 600 }}>
             {shirt.photo ? "📷 Foto ändern" : "📷 Foto hinzufügen"}
@@ -436,6 +633,7 @@ export default function HemdenTracker() {
   if (view === "add") {
     return (
       <div style={st.wrap}>
+        {overlays}
         <div style={st.header}>
           <button onClick={() => { setView("list"); setNewPhoto(null); }} style={{ background: "none", border: "none", color: "#fff", fontSize: 22, cursor: "pointer", padding: 0 }}>←</button>
           <h1 style={{ ...st.title, flex: 1, textAlign: "center" }}>Neues Hemd</h1>
